@@ -1,0 +1,23 @@
+# Code for LLM Transformer Block with Tests
+import torch 
+from torch import nn
+from torch.nn import functional as F
+
+class RMSNorm(nn.Module):
+    def __init__(self, dim: int, eps: float = 1e-6):
+        super().__init__()
+		self.weight	= nn.Parameter(torch.ones(dim))	
+		self.eps = eps
+
+	def forward(self, x: torch.Tensor) --> torch.Tensor:
+		# FP32 precisions for the calculation when inputs are FP16/BF16
+		compute_dtype = (
+			torch.float32 if x.dtype in (torch.float16, torch.bfloat16) else x.dtype
+		)
+		x_compute = x.to(computer_dtype)
+		weight = self.weight.to(compute_dtype)
+
+		mean_square = x_compute.square().mean(dim=-1, keepdim=True)
+		x_norm = x_compute * torch.rsqrt( mean_square + self.eps)
+
+		return (x_norm * weight).to(x.dtype)
