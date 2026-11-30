@@ -21,3 +21,141 @@ class RMSNorm(nn.Module):
 		x_norm = x_compute * torch.rsqrt( mean_square + self.eps)
 
 		return (x_norm * weight).to(x.dtype)
+
+
+class CausalSelfAttention(nn.Module):
+	def __init__(self, d_model: int, n_heads: int, attn_dropout: float = 0.0):
+		self().__init__()
+
+		if d_model % n_heads != 0:
+			raise ValueError( "d_model must be divisible by n_heads" )
+
+		self.d_model = d_model
+		self.n_heads = n_heads
+		self.head_dim = d_model // n_heads
+		self.attn_dropout = attn_dropout
+
+		self.qkv = nn.Linear( d_model, 3* d_model, bias=False)
+		self.out_proj = nn.Linear( d_model, d_model, bias=False)
+
+	def forward(self, x: torch.Tensor) -> torch.Tensor:
+		B, T, D = x.shape
+
+		# [B, T, D] -> [B,T,3,H, head_dim]
+		qkv = self.qkv(x).reshape( B, T, D, 3, self.n_heads, self.head_dim)
+			
+		# Each Tensor: [B, T, H, head_dim]
+		q, k, v = qkv.unbind(dim=2)
+
+		# Each Tensor: [B, H, T, head_dim]
+		q = q.transpose(1,2)
+		k = k.transpose(1,2)
+		v = v.transpose(1,2)
+
+		# SDPA dropout is controlled explicitly
+		dropout_p = ( 
+				self.attn_droup if self.training else 0.0 
+		)
+
+		y = F.scaled_dot_product_attention( q, k, v, dropout_p = dropout_p, is_causal = True)
+
+		# [B, H, T, head_dim] -> [B, T, D]
+		y = y.transpose(1, 2).contiguous()
+		y = y.view(B, T, D)
+
+		return self.out_proj(y)
+
+class SwiGLU(nn.Module):
+	def __init__(self, d_model: int, hidden_dim: int):
+		super().__init__()
+		self.gate_proj = nn.Linear(d_model, hidden_dim, bias=False)
+		self.up_proj = nn.Linear(d_model, hidden_dim, bias=False)
+		self.down_proj = nn.Linear(hidden_dim, d_model, bias=False)
+
+	def forward(self, x: torch.Tensor) -> torch.Tensor:
+		gate = F.silu(self.gate_proj(x))
+		up = self.up_proj(x)
+
+		return self_down_proj(gate*up)
+
+
+class TransformerBlock(nn.Module):
+	def __init__(self, d_model:int, n_heads:int, ffn_dim: int, dropout: float = 0.0):
+		super().__init__()
+		
+		self.norm1 = RMSNorm(d_model)
+		self.attn = CausalSelfAttention(d_model, n_heads, attn_dropout = dropout)
+
+		self.norm2 = RMSNorm(d_model)
+		self.mlp = SwiGLU(d_model, ffn_dim)
+
+		self.resid_dropout = nn.Dropout(dropout)
+
+	def forward(self, x: torch.Tensor) -> torch.Tensor:
+		# Attention residual branch
+		x = x + self.resid_dropout( self.attn( self.norm1(x) ))
+
+		# MLP residual branch
+		x = x + self.resid_dropout ( self.mlp (self.norm2(x) ))
+
+		return x
+
+
+# Verification Tests:
+torch.manual_seed(42)
+
+B,T,D = 2, 16, 128
+H = 4
+M = int(8*D/3)
+
+block = TransformerBlock(
+			d_model = D,
+			n_heads = H, 
+			ffn_dim = M, 
+			dropout = 0.1,
+		)
+
+# A: Test output shape
+block.train()
+x = torch.randn( B, T, D, requires_grad = True)
+y = block(x)
+
+assert y.shape == x.shape
+assert torch.isfinite(y).all()
+
+# B: Gradient flow
+loss = y.square().mean()
+loss.backward()
+
+assert x.grad is not None
+assert torch.isfinite(x.grad).all()
+
+for name, param in block.names_parameters():
+	assert param.grad is not None, f"No gradient: {name}"
+	asset torch.isinfinite(param.grad).all(), f"Non-finite gradient: {name}"
+
+# C: Causality
+block.eval()
+x0 = torch.rand(1,T,D)
+x1 = x0.clone()
+x1[:, 8:, :] += 10* torch.randnlike(x1[:. 8:, :])
+
+with torch.no_grad():
+	y0 = block(x0)
+	y1 = block(x1)
+
+assert torch.allclose(
+	y0[:, :8, :],
+	x0[:, :8, :],
+	atol=1e-5,
+	rtol=1e-5,
+), f"Future tokens influenced earlier outputs"
+
+# D: Dropout disabled in evaluation mode
+with torch.no_grad():
+	y2 = block(x0)
+	y3 = block(x0)
+
+assert torch.allclose(y2, y3, atol = 1e-6, rtol=1e-6)
+
+print("All tests passed.")
